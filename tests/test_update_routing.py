@@ -21,7 +21,8 @@ GROUP, CHANNEL, ADMIN, NEWCOMER = -100123, -100987, 424242, 555
 BOT_METHODS = ("send_message", "send_photo", "send_animation", "copy_message",
                "forward_message", "delete_message", "restrict_chat_member", "ban_chat_member",
                "unban_chat_member", "edit_message_text", "answer_callback_query",
-               "get_chat_administrators", "get_chat", "get_chat_member")
+               "get_chat_administrators", "get_chat", "get_chat_member",
+               "create_chat_invite_link")
 
 
 class Runner:
@@ -704,3 +705,43 @@ def test_the_offered_post_can_be_posted_instead_through_a_real_button(router):
     calls["copy_message"].assert_awaited_once_with(chat_id=GROUP, from_chat_id=ADMIN, message_id=10)
     assert router.bot.forward_sources() == {}
     assert router.bot.source_offer(ADMIN) is None
+
+
+# ── 🚪 the join check: a stranger's private chat ───────────────────────────
+def _stranger(text, command=False, message_id=30):
+    """A private message from somebody who is not a bot admin."""
+    payload = {"message_id": message_id, "date": 0, "text": text,
+               "chat": {"id": NEWCOMER, "type": "private"},
+               "from": {"id": NEWCOMER, "is_bot": False, "first_name": "Sam"}}
+    if command:
+        payload["entities"] = [{"type": "bot_command", "offset": 0,
+                                "length": len(text.split()[0])}]
+    return {"update_id": 9, "message": payload}
+
+
+def test_a_stranger_is_asked_the_join_question(router):
+    calls = router.send(_stranger("/start", command=True))
+
+    record = router.bot.join_challenge(NEWCOMER)
+    assert record and record["answer"]
+    text = calls["send_message"].await_args.args[1]
+    assert "One quick question" in text
+    assert router.bot.join_challenge(ADMIN) is None        # the owner is never asked
+
+
+def test_the_answer_to_the_join_question_arrives_in_the_private_chat(router):
+    router.send(_stranger("/start", command=True))
+    answer = router.bot.join_challenge(NEWCOMER)["answer"]
+
+    calls = router.send(_stranger(answer))
+
+    assert router.bot.join_is_verified(NEWCOMER)
+    assert router.bot.join_challenge(NEWCOMER) is None
+    assert "Verified" in calls["send_message"].await_args.args[1]
+
+
+def test_verify_brings_the_question_back(router):
+    calls = router.send(_stranger("/verify", command=True))
+
+    assert router.bot.join_challenge(NEWCOMER) is not None
+    assert "One quick question" in calls["send_message"].await_args.args[1]
