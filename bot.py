@@ -5,6 +5,7 @@ from __future__ import annotations
 import os, sys, json, asyncio, logging, argparse, signal, time, re, secrets
 from copy import deepcopy
 from dataclasses import asdict
+from types import SimpleNamespace
 from urllib.parse import unquote, urlsplit
 from pathlib import Path
 import httpx
@@ -331,6 +332,41 @@ MEMBER_PERMISSIONS = ChatPermissions(
     can_add_web_page_previews=True, can_invite_users=True,
 )
 
+# ── 🚪 join check: the question a stranger answers before the bot opens ──────
+# The bot belongs to its owner, so a stranger who finds it is not left with a
+# bare "not authorised": the bot asks a short question first — a random sum by
+# default, or the owner's own question — and only then hands over the links to
+# the channel/group the prices are published in.  The question comes again on
+# every /start until it is answered, so nobody gets in by simply walking away.
+JOIN_CHECK_KINDS = ("math", "word", "custom")
+#: kind → what the admin screen calls it
+JOIN_KIND_TITLES = {"math": "➕ A maths sum",
+                    "word": "🔤 Type the word",
+                    "custom": "✍️ My own question"}
+#: kind → the short name a button shows
+JOIN_KIND_SHORT = {"math": "Maths sum", "word": "Word", "custom": "My question"}
+JOIN_ATTEMPT_CHOICES = (1, 2, 3, 5)
+JOIN_TIMEOUT_CHOICES = (2, 5, 10, 30)          # minutes to answer
+JOIN_LOCK_CHOICES = (5, 15, 60, 720)           # minutes to wait after failing
+JOIN_LOCK_TITLES = {5: "5 min", 15: "15 min", 60: "1 hour", 720: "12 hours"}
+JOIN_MAX_VERIFIED = 5000          # remembered members; the oldest records fall off
+JOIN_MAX_PENDING = 2000           # unanswered questions kept in the state
+JOIN_CHALLENGE_TTL = 7 * 24 * 3600    # …and for how long (a question nobody answered)
+JOIN_MAX_QUESTION = 300           # a custom question, in characters
+JOIN_MAX_ANSWER = 100             # its answer — long enough for a short sentence
+JOIN_MAX_WELCOME = 1000           # the message sent once the question is answered
+DEFAULT_JOIN_QUESTION = (
+    "🚪 <b>One quick question</b>\n\n"
+    "Hi {NAME}! To keep bots out, answer this one before I open:\n\n"
+    "{QUESTION}\n\n"
+    "⏳ {MINUTES} minutes · {LEFT} attempt(s) left."
+)
+DEFAULT_JOIN_WELCOME = (
+    "✅ <b>Verified — welcome!</b>\n\n"
+    "Thanks {NAME}, you answered the question. {WHERE}"
+    "This chat only runs the check; the prices are posted by the bot's owner."
+)
+
 # ── 🧹 group cleanup: remove join notices and every useless message ─────────
 # The group is a price board, not a chat room: "X joined the group" notices and
 # member spam push the price post off the screen.  Each rule below is its own
@@ -469,6 +505,15 @@ DEFAULT_SETTINGS = {
     "captcha_attempts": 3,         # wrong words before the member is muted/removed
     "captcha_timeout": 5,          # minutes before a pending challenge expires
     "captcha_action": "restrict",  # what happens then: "restrict" | "kick" | "ban"
+    # ── 🚪 join check: the question a new user answers in the private chat ──
+    "join_check_enabled": True,     # ask strangers a question before answering them
+    "join_check_kind": "math",      # "math" | "word" | "custom"
+    "join_check_attempts": 3,       # wrong answers before the cooldown
+    "join_check_timeout": 10,       # minutes a question stays answerable
+    "join_lock_minutes": 15,        # minutes to wait after running out
+    "join_question": "",            # the owner's own question (kind == "custom")
+    "join_answer": "",              # its answer, matched case-insensitively
+    "join_welcome": "",             # empty = DEFAULT_JOIN_WELCOME
 }
 
 def clean_extra_button_label(value) -> str:
@@ -1805,6 +1850,323 @@ def render_captcha(tpl: str, *, word: str, name: str, user_id, group: str,
     return apply_template(pattern.sub(lambda m: mapping[m.group(1)], tpl))
 
 
+# ── 🚪 join check settings ──────────────────────────────────────────────────
+def clean_join_text(value, limit: int) -> str:
+    """Owner-written text for the join check, or ``""`` when it is unusable."""
+    text = str(value or "").strip()
+    return text if 0 < len(text) <= limit else ""
+
+
+def _plain_text(text) -> str:
+    """HTML without its tags — for showing a rendered preview inside <code>."""
+    return re.sub(r"<[^>]{1,120}>", "", str(text or "")).replace("&amp;", "&")
+
+
+def clean_join_question(value) -> str:
+    return clean_join_text(value, JOIN_MAX_QUESTION)
+
+
+def clean_join_answer(value) -> str:
+    return clean_join_text(value, JOIN_MAX_ANSWER)
+
+
+def clean_join_welcome(value) -> str:
+    return clean_join_text(value, JOIN_MAX_WELCOME)
+
+
+def join_check_enabled() -> bool:
+    return get_settings().get("join_check_enabled", True) is not False
+
+
+def join_check_kind_for(value) -> str:
+    """A choice as stored — the pure form, for ``load()`` to use before ``state`` exists."""
+    return value if value in JOIN_CHECK_KINDS else DEFAULT_SETTINGS["join_check_kind"]
+
+
+def join_check_kind() -> str:
+    return join_check_kind_for(get_settings().get("join_check_kind"))
+
+
+def join_check_attempts() -> int:
+    return _clean_choice(get_settings().get("join_check_attempts"),
+                         JOIN_ATTEMPT_CHOICES, DEFAULT_SETTINGS["join_check_attempts"])
+
+
+def join_check_timeout() -> int:
+    """Minutes the question stays answerable."""
+    return _clean_choice(get_settings().get("join_check_timeout"),
+                         JOIN_TIMEOUT_CHOICES, DEFAULT_SETTINGS["join_check_timeout"])
+
+
+def join_lock_minutes() -> int:
+    """Minutes a member waits after running out of attempts."""
+    return _clean_choice(get_settings().get("join_lock_minutes"),
+                         JOIN_LOCK_CHOICES, DEFAULT_SETTINGS["join_lock_minutes"])
+
+
+def join_custom_question() -> tuple[str, str]:
+    """The owner's own question and answer — ``("", "")`` while it is unusable."""
+    question = clean_join_question(get_settings().get("join_question"))
+    answer = clean_join_answer(get_settings().get("join_answer"))
+    return (question, answer) if question and answer else ("", "")
+
+
+def join_question(kind: str | None = None) -> tuple[str, str]:
+    """``(question_html, expected_answer)`` — a fresh question every time."""
+    kind = kind if kind in JOIN_CHECK_KINDS else join_check_kind()
+    if kind == "custom":
+        question, answer = join_custom_question()
+        if question and answer:
+            return question, answer
+        kind = "math"                 # chosen but never written: fall back to the sum
+    if kind == "word":
+        word = new_captcha_word()
+        return f"🔤 <b>Type this word to continue</b>\n<code>{word}</code>", word
+    first, second = secrets.randbelow(9) + 2, secrets.randbelow(9) + 2
+    if secrets.randbelow(2):
+        return f"➕ <b>{first} + {second} = ?</b>", str(first + second)
+    high, low = max(first, second), min(first, second)
+    return f"➖ <b>{high} − {low} = ?</b>", str(high - low)
+
+
+def join_answer_matches(answer, expected) -> bool:
+    """Numbers compare as numbers, words ignore case, spaces and punctuation."""
+    given, want = str(answer or "").strip(), str(expected or "").strip()
+    if not given or not want:
+        return False
+    if want.isdigit() and re.fullmatch(r"\d{1,6}\s*[.!]?", given):
+        return int(given.rstrip(".! ")) == int(want)
+
+    def normalise(text):
+        return "".join(ch for ch in str(text or "").lower() if ch.isalnum())
+
+    return normalise(given) == normalise(want)
+
+
+# ── 🚪 join check state: pending questions + the members who answered ───────
+def join_challenges() -> dict:
+    records = state.get("join_check")
+    return records if isinstance(records, dict) else {}
+
+
+def join_challenge(user_id) -> dict | None:
+    try:
+        record = join_challenges().get(str(int(user_id)))
+    except (TypeError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def join_verified() -> dict:
+    records = state.get("join_verified")
+    return records if isinstance(records, dict) else {}
+
+
+def join_verified_count() -> int:
+    return len(join_verified())
+
+
+def join_is_verified(user_id) -> bool:
+    try:
+        return str(int(user_id)) in join_verified()
+    except (TypeError, ValueError):
+        return False
+
+
+def verify_join_user(user_id, name="") -> bool:
+    """Remember a member who answered; True only the first time."""
+    try:
+        user_id = int(user_id)
+    except (TypeError, ValueError):
+        return False
+    if not user_id:
+        return False
+    records = dict(join_verified())
+    known = str(user_id) in records
+    records[str(user_id)] = {"name": str(name or "")[:80], "at": int(time.time())}
+    if len(records) > JOIN_MAX_VERIFIED:          # the oldest records fall off
+        order = sorted(records, key=lambda key: _clean_int((records.get(key) or {}).get("at")))
+        for key in order[:len(records) - JOIN_MAX_VERIFIED]:
+            records.pop(key, None)
+    state["join_verified"] = records
+    return not known
+
+
+def forget_join_challenge(user_id) -> bool:
+    try:
+        key = str(int(user_id))
+    except (TypeError, ValueError):
+        return False
+    records = dict(join_challenges())
+    gone = records.pop(key, None) is not None
+    if gone:
+        state["join_check"] = records
+    return gone
+
+
+def forget_join_verified() -> int:
+    """Every member answers again — the count that was forgotten."""
+    count = join_verified_count()
+    state["join_verified"] = {}
+    return count
+
+
+def normalize_join_challenges(value) -> dict:
+    """Only answerable records survive a load: one without its answer would lock
+    its member out for good."""
+    records = value if isinstance(value, dict) else {}
+    clean = {}
+    for key, record in records.items():
+        if not (isinstance(key, str) and key.isdigit() and isinstance(record, dict)):
+            continue
+        question = clean_join_question(record.get("question"))
+        answer = clean_join_answer(record.get("answer"))
+        if not question or not answer:
+            continue
+        kind = record.get("kind") if record.get("kind") in JOIN_CHECK_KINDS else "math"
+        clean[key] = {"kind": kind, "question": question, "answer": answer,
+                      "name": str(record.get("name") or "")[:80],
+                      "tries": _clean_int(record.get("tries")),
+                      "msg_id": _clean_optional_int(record.get("msg_id")),
+                      "at": _clean_int(record.get("at")),
+                      "expires": _clean_int(record.get("expires")),
+                      "locked_until": _clean_int(record.get("locked_until"))}
+    # a question nobody answered is noise a week later; and the count is capped
+    now = int(time.time())
+    fresh = {key: value for key, value in clean.items()
+             if not value["at"] or now - value["at"] <= JOIN_CHALLENGE_TTL}
+    newest = sorted(fresh.items(), key=lambda item: item[1]["at"])
+    return dict(newest[-JOIN_MAX_PENDING:])
+
+
+def normalize_join_verified(value) -> dict:
+    records = value if isinstance(value, dict) else {}
+    clean = {}
+    for key, record in records.items():
+        if not (isinstance(key, str) and key.isdigit() and key != "0"):
+            continue
+        entry = record if isinstance(record, dict) else {}
+        clean[key] = {"name": str(entry.get("name") or "")[:80],
+                      "at": _clean_int(entry.get("at"))}
+    order = sorted(clean, key=lambda key: clean[key]["at"])
+    return {key: clean[key] for key in order[-JOIN_MAX_VERIFIED:]}
+
+
+def normalize_join_invites(value) -> dict:
+    """Cached invite links: only a real t.me link for a real chat id."""
+    records = value if isinstance(value, dict) else {}
+    clean = {}
+    for key, url in records.items():
+        text = str(url or "").strip()
+        if isinstance(key, str) and re.fullmatch(r"-?\d+", key) \
+                and text.startswith(("https://t.me/", "http://t.me/")) and len(text) <= 200:
+            clean[key] = text
+    return clean
+
+
+def join_target_link(kind: str) -> tuple[str, str] | None:
+    """``(label, url)`` for a destination with a public link — no API call needed."""
+    chat_id = chat_of(kind)
+    if not isinstance(chat_id, int):
+        return None
+    record = known_chat(chat_id) or {}
+    username = str(record.get("username") or "")
+    if not username:
+        return None
+    title = chat_title_of(kind) or str(record.get("title") or kind.title())
+    return join_link_label(kind, title), f"https://t.me/{username}"
+
+
+def join_link_label(kind: str, title: str) -> str:
+    label = f"{'📢' if kind == 'channel' else '👥'} Join {title}"
+    return label if len(label) <= 64 else label[:63] + "…"
+
+
+async def join_link_buttons(bot) -> list[list]:
+    """The ➡️ buttons under the welcome: a public link, or a cached invite link."""
+    rows = []
+    for kind in ("channel", "group"):        # 📢 the public one first
+        chat_id = chat_of(kind)
+        if not isinstance(chat_id, int):
+            continue
+        found = join_target_link(kind)
+        url = found[1] if found else ""
+        if not url:
+            invites = normalize_join_invites(state.get("join_invites"))
+            url = invites.get(str(chat_id), "")
+            if not url:
+                create = getattr(bot, "create_chat_invite_link", None)
+                if create is not None:      # private chats have no public link
+                    try:
+                        link = await create(chat_id, name="Join check")
+                        url = str(getattr(link, "invite_link", "") or "")
+                    except Exception as e:
+                        log.debug("Could not create an invite link for %s: %s", chat_id, e)
+                if url:
+                    invites[str(chat_id)] = url
+                    state["join_invites"] = invites
+                    save()
+        if not url:
+            continue
+        rows.append([B(join_link_label(kind, chat_title_of(kind) or f"chat {chat_id}"), url=url)])
+    return rows
+
+
+def render_join_question(record: dict, left: int) -> str:
+    """Fill the join-question template. Single pass — inserted text is not re-scanned."""
+    mapping = {
+        "QUESTION": record.get("question") or "",
+        "NAME": html_escape(record.get("name") or "there"),
+        "MINUTES": str(join_check_timeout()),
+        "ATTEMPTS": str(join_check_attempts()),
+        "LEFT": str(max(left, 0)),
+    }
+    keys = sorted(mapping, key=len, reverse=True)
+    pattern = re.compile(r"\{(" + "|".join(re.escape(k) for k in keys) + r")\}")
+    return apply_template(pattern.sub(lambda m: mapping[m.group(1)], DEFAULT_JOIN_QUESTION))
+
+
+def join_welcome_text(user=None) -> str:
+    """The message a verified member gets — with the chats the prices go to."""
+    tpl = clean_join_welcome(get_settings().get("join_welcome")) or DEFAULT_JOIN_WELCOME
+    name = (getattr(user, "full_name", None) or getattr(user, "first_name", None) or "there")
+    places = []
+    for kind, icon in (("channel", "📢"), ("group", "👥")):
+        if chat_of(kind):
+            title = chat_title_of(kind) or str(chat_of(kind))
+            places.append(f"{icon} <b>{html_escape(title)}</b>")
+    where = ""
+    if places:
+        where = "The prices are posted in " + " and ".join(places) + ".\n\n"
+    mapping = {"NAME": html_escape(name), "WHERE": where,
+               "CHANNEL": html_escape(chat_title_of("channel") or "not set"),
+               "GROUP": html_escape(chat_title_of("group") or "not set")}
+    keys = sorted(mapping, key=len, reverse=True)
+    pattern = re.compile(r"\{(" + "|".join(re.escape(k) for k in keys) + r")\}")
+    return apply_template(pattern.sub(lambda m: mapping[m.group(1)], tpl))
+
+
+def join_question_kb():
+    """The two buttons under the question — a stranger may press these."""
+    return KB([[B("🔄 New question", callback_data="gate_new")],
+               [B("❓ What is this?", callback_data="gate_help")]])
+
+
+def join_locked_text(record: dict) -> str:
+    wait = int(record.get("locked_until") or 0) - int(time.time())
+    minutes = max(1, (wait + 59) // 60)
+    return ("⏳ <b>Too many wrong answers</b>\n\n"
+            f"Try again in about <b>{minutes} minute(s)</b>.\n\n"
+            "If that is a mistake, ask the bot's owner to reset the check.")
+
+
+def join_cooldown_left(record: dict | None) -> int:
+    """Seconds left on a cooldown — 0 when the member may answer now."""
+    if not isinstance(record, dict):
+        return 0
+    return max(0, int(record.get("locked_until") or 0) - int(time.time()))
+
+
 def custom_emoji_id(message) -> str:
     """The custom emoji id inside a message: text, caption, or emoji sticker.
 
@@ -1947,6 +2309,11 @@ def empty_state():
             "channel_last_msg_id": None, "channel_last_msg_time": None,
             # anti-scam: {chat_id:user_id → {word, tries, msg_id, expires, …}}
             "captcha": {},
+            # 🚪 join check: {user_id → {question, answer, tries, msg_id, …}} and
+            # the members who already answered, plus the invite links cached for them
+            "join_check": {},
+            "join_verified": {},
+            "join_invites": {},
             # 🧹 group cleanup: what it removed, and the warnings still on screen
             "cleanup": {"removed": 0, "reason": "", "name": "", "at": 0},
             "cleanup_notices": {},
@@ -2032,6 +2399,22 @@ def load():
         data["settings"]["captcha_action"] = DEFAULT_SETTINGS["captcha_action"]
     if not isinstance(data["settings"].get("captcha_enabled"), bool):
         data["settings"]["captcha_enabled"] = DEFAULT_SETTINGS["captcha_enabled"]
+    # ── 🚪 join check: one switch, two choices, the owner's own words ──
+    data["settings"]["join_check_kind"] = join_check_kind_for(data["settings"].get("join_check_kind"))
+    data["settings"]["join_check_attempts"] = _clean_choice(
+        data["settings"].get("join_check_attempts"),
+        JOIN_ATTEMPT_CHOICES, DEFAULT_SETTINGS["join_check_attempts"])
+    data["settings"]["join_check_timeout"] = _clean_choice(
+        data["settings"].get("join_check_timeout"),
+        JOIN_TIMEOUT_CHOICES, DEFAULT_SETTINGS["join_check_timeout"])
+    data["settings"]["join_lock_minutes"] = _clean_choice(
+        data["settings"].get("join_lock_minutes"),
+        JOIN_LOCK_CHOICES, DEFAULT_SETTINGS["join_lock_minutes"])
+    data["settings"]["join_question"] = clean_join_question(data["settings"].get("join_question"))
+    data["settings"]["join_answer"] = clean_join_answer(data["settings"].get("join_answer"))
+    data["settings"]["join_welcome"] = clean_join_welcome(data["settings"].get("join_welcome"))
+    if not isinstance(data["settings"].get("join_check_enabled"), bool):
+        data["settings"]["join_check_enabled"] = DEFAULT_SETTINGS["join_check_enabled"]
     # ── 🧹 group cleanup: booleans and one choice, anything else back to default ──
     if not isinstance(data["settings"].get(CLEANUP_MASTER_KEY), bool):
         data["settings"][CLEANUP_MASTER_KEY] = DEFAULT_SETTINGS[CLEANUP_MASTER_KEY]
@@ -2073,6 +2456,10 @@ def load():
                 and re.fullmatch(r"-?\d+:\d+", key) and record.get("word")):
             clean[key] = record
     data["captcha"] = clean
+    # 🚪 join check: a question without its answer would lock a member out forever
+    data["join_check"] = normalize_join_challenges(data.get("join_check"))
+    data["join_verified"] = normalize_join_verified(data.get("join_verified"))
+    data["join_invites"] = normalize_join_invites(data.get("join_invites"))
     # 🧹 group cleanup: a small counter block + the warnings still on screen
     data["cleanup"] = normalize_cleanup_stats(data.get("cleanup"))
     data["cleanup_notices"] = normalize_cleanup_notices(data.get("cleanup_notices"))
@@ -2715,6 +3102,8 @@ def settings_kb():
         [B("🖼 Button icons", callback_data="button_icons"),
          B("🖼 Post banner", callback_data="banner_menu")],
         [set_channel_button(), B("🛡 Anti-scam", callback_data="antiscam")],
+        [B(f"🚪 Join check: {'ON ✅' if join_check_enabled() else 'OFF ❌'}", callback_data="joinc"),
+         B(f"👥 Verified: {join_verified_count()}", callback_data="joinc_verified")],
         [B(f"📤 Auto-forward: {forward_label()}", callback_data="toggle_forward_target")],
         [B(f"↪️ Group → channel: {'ON ✅' if group_to_channel_enabled() else 'OFF ❌'}",
            callback_data="toggle_group_to_channel")],
@@ -3587,6 +3976,79 @@ def antiscam_kb():
         [B("⬅️ Back", callback_data="panel")],
     ])
 
+
+# ── 🚪 Join check ───────────────────────────────────────────────────────────
+# The question a stranger answers in the private chat before the bot tells them
+# anything — and the welcome that then carries the links to the price chats.
+def join_check_text() -> str:
+    pending = len(join_challenges())
+    verified = join_verified_count()
+    kind = join_check_kind()
+    question, answer = join_custom_question()
+    kind_line = JOIN_KIND_TITLES[kind]
+    if kind == "custom" and not question:
+        kind_line += " <i>(not written yet — the maths sum is used)</i>"
+    sample, _expected = join_question(kind)
+    sample_shown = _plain_text(sample)
+    if len(sample_shown) > 300:
+        sample_shown = sample_shown[:299] + "…"
+    # a sample name, so the owner sees the finished welcome and not "{NAME}"
+    welcome_shown = _plain_text(join_welcome_text(SimpleNamespace(full_name="Sam")))
+    if len(welcome_shown) > 300:
+        welcome_shown = welcome_shown[:299] + "…"
+    links = []
+    for target in ("channel", "group"):
+        if not chat_of(target):
+            continue
+        found = join_target_link(target)
+        links.append(f"• {join_link_label(target, chat_title_of(target) or str(chat_of(target)))}"
+                     + ("" if found else " — invite link made when needed"))
+    links_text = "\n".join(links) or ("• <i>no channel or group is set yet — the welcome has no "
+                                      "buttons until one is</i>")
+    cooldown = JOIN_LOCK_TITLES.get(join_lock_minutes(), f"{join_lock_minutes()} min")
+    return (
+        f"🚪 <b>Join check</b>\n\n"
+        f"A stranger who opens the bot in a private chat is asked one short question. "
+        f"Answer it and the bot sends the links to the price chats; leave it and the "
+        f"question comes again on the next /start.\n\n"
+        f"Join check: <b>{'ON ✅' if join_check_enabled() else 'OFF ❌'}</b>\n"
+        f"Question: <b>{kind_line}</b>\n"
+        f"Wrong answers allowed: <b>{join_check_attempts()}</b> · answer within "
+        f"<b>{join_check_timeout()} min</b>\n"
+        f"After failing: <b>{cooldown}</b> cooldown\n"
+        f"Waiting for an answer: <b>{pending}</b> · verified: <b>{verified}</b>\n\n"
+        f"<b>Question they see</b>\n<code>{html_escape(sample_shown)}</code>\n\n"
+        f"<b>Welcome they get</b>\n<code>{html_escape(welcome_shown)}</code>\n\n"
+        f"<b>Buttons on the welcome</b>\n{links_text}\n\n"
+        f"Placeholders: <code>{{NAME}}</code> <code>{{QUESTION}}</code> "
+        f"<code>{{MINUTES}}</code> <code>{{LEFT}}</code> in the question, "
+        f"<code>{{NAME}}</code> <code>{{WHERE}}</code> <code>{{CHANNEL}}</code> "
+        f"<code>{{GROUP}}</code> <code>{{PAIR}}</code> in the welcome.\n\n"
+        f"ℹ️ Only strangers are asked: the bot's admins never are. /verify brings the "
+        f"question (or the links) back."
+    )
+
+
+def join_check_kb():
+    cooldown = JOIN_LOCK_TITLES.get(join_lock_minutes(), f"{join_lock_minutes()} min")
+    return KB([
+        [B(f"🚪 Join check: {'ON ✅' if join_check_enabled() else 'OFF ❌'}",
+           callback_data="joinc_toggle")],
+        [B(f"❓ Question: {JOIN_KIND_SHORT[join_check_kind()]}", callback_data="joinc_kind")],
+        [B(f"🔢 Attempts: {join_check_attempts()}", callback_data="joinc_attempts"),
+         B(f"⏰ Answer in: {join_check_timeout()} min", callback_data="joinc_timeout")],
+        [B(f"⏳ Cooldown: {cooldown}", callback_data="joinc_lock")],
+        [B("✍️ Set my own question", callback_data="joinc_ask")],
+        [B("👁 Preview", callback_data="joinc_preview")],
+        [B("📝 Edit welcome", callback_data="joinc_welcome"),
+         B("♻️ Reset welcome", callback_data="joinc_welcome_reset")],
+        [B(f"👥 Verified: {join_verified_count()}", callback_data="joinc_verified"),
+         B("🗑 Forget verified", callback_data="joinc_forget")],
+        [B("♻️ Refresh invite links", callback_data="joinc_invites")],
+        [B("⬅️ Back", callback_data="settings")],
+    ])
+
+
 # ── 🖼 Button icons & post banner (admin screens) ───────────────────────────
 # The labels of these two screens themselves.  They are listed here instead of
 # reading their keyboards: those screens are built from this list, so building
@@ -4217,7 +4679,9 @@ def panel_text():
         f"<b>{'ON' if channel_to_group_enabled() else 'OFF'}</b> "
         f"(from <b>{html_escape(forward_source_summary())}</b>) · 🛡 Verification: "
         f"<b>{'ON' if captcha_enabled() else 'OFF'}</b>"
-        f"{f' ({pending} waiting' + (f', {locked} for you' if locked else '') + ')' if pending or locked else ''}\n"
+        f"{f' ({pending} waiting' + (f', {locked} for you' if locked else '') + ')' if pending or locked else ''}"
+        f" · 🚪 Join check: <b>{'ON' if join_check_enabled() else 'OFF'}</b>"
+        f"{f' ({join_verified_count()} verified)' if join_verified_count() else ''}\n"
         f"📝 Header: <code>{header_short}</code>\n"
         f"📝 Body: <code>{body_short}</code>\n"
         f"📝 Footer: <code>{footer_short}</code>\n"
@@ -4304,6 +4768,12 @@ def settings_text():
         f"   ({captcha_attempts()} attempts, {captcha_timeout()} min, then "
         f"{CAPTCHA_ACTION_TITLES[captcha_action()]}).\n"
         f"   Tap 🛡 Anti-scam to change it and to write your own challenge message.\n\n"
+        f"🚪 Join check: <b>{'ON ✅' if join_check_enabled() else 'OFF ❌'}</b> — "
+        f"<b>{JOIN_KIND_SHORT[join_check_kind()]}</b>\n"
+        f"   A stranger who opens the bot in a private chat is asked one short question;\n"
+        f"   answer it and the bot sends the links to your channel and group. The question\n"
+        f"   returns on every /start until it is answered ({join_check_attempts()} tries,\n"
+        f"   {join_check_timeout()} min, then a cooldown). Tap 🚪 Join check to change it.\n\n"
         f"🗄 Database (state store): <b>{'connected ✅' if db_is_persistent() else 'NOT connected ⚠️'}</b>\n"
         f"   <code>{html_escape(STORE.describe())}</code>\n"
         f"   Tap 🗄 Database to check the store or configure a custom Redis REST endpoint.\n\n"
@@ -4470,7 +4940,13 @@ async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
             return await send_setup_checklist(u)
         await offer_database_setup(u)
         await u.message.reply_html(panel_text(), reply_markup=panel())
-    else: await u.message.reply_text("⛔ You are not authorized. Ask the bot admin to add your ID.")
+    # 🚪 A stranger is not turned away with a bare "not authorised": the join
+    # check asks its question (and, once answered, sends the links to the price
+    # chats) on every /start until it is answered.
+    elif await join_gate(c.bot, chat, u.effective_user):
+        return
+    elif u.message is not None:
+        await u.message.reply_text("⛔ You are not authorized. Ask the bot admin to add your ID.")
 
 async def setgroup(u: Update, c):
     if not is_admin(u): return
@@ -4808,6 +5284,219 @@ async def sweep_captcha(bot) -> int:
         save()
     return locked
 
+
+# ── 🚪 join check: the question a stranger answers before the bot opens ──────
+def join_user_name(user) -> str:
+    return (getattr(user, "full_name", None) or getattr(user, "first_name", None)
+            or str(getattr(user, "id", "")) or "")
+
+
+async def ask_join_question(bot, chat, user) -> dict | None:
+    """Ask (or re-ask) the join question; ``None`` when a cooldown is running.
+
+    A new question replaces the previous one, so the private chat never fills
+    up with abandoned questions — exactly one is on screen at a time.
+    """
+    user_id = getattr(user, "id", None)
+    if not user_id or chat is None:
+        return None
+    previous = join_challenge(user_id)
+    if join_cooldown_left(previous):
+        await _safe(bot.send_message, chat.id, join_locked_text(previous), parse_mode="HTML")
+        return None
+    name = join_user_name(user)
+    question, answer = join_question()
+    record = {"kind": join_check_kind(), "question": question, "answer": answer,
+              "name": name, "tries": 0, "at": int(time.time()),
+              "expires": int(time.time()) + join_check_timeout() * 60,
+              "msg_id": None, "locked_until": 0}
+    if previous:
+        await _safe(bot.delete_message, chat.id, previous.get("msg_id"))
+    records = dict(join_challenges())
+    records[str(int(user_id))] = record
+    state["join_check"] = records
+    try:
+        sent = await bot.send_message(chat.id, render_join_question(record, join_check_attempts()),
+                                      parse_mode="HTML", disable_web_page_preview=True,
+                                      reply_markup=join_question_kb())
+        record["msg_id"] = getattr(sent, "message_id", None)
+    except Exception as e:
+        log.warning("Could not send the join question to %s: %s", user_id, e)
+        forget_join_challenge(user_id)
+        save()
+        return None
+    save()
+    log.info("🚪 Join question sent to %s (%s)", name, user_id)
+    return record
+
+
+async def send_join_welcome(bot, chat, user) -> None:
+    """The verified member's message — with the link to every price chat."""
+    rows = await join_link_buttons(bot)
+    if chat is None:
+        return
+    try:
+        await bot.send_message(chat.id, join_welcome_text(user), parse_mode="HTML",
+                               disable_web_page_preview=True,
+                               reply_markup=KB(rows) if rows else None)
+    except Exception as e:                 # a broken owner-written HTML must not silence us
+        log.warning("Could not send the join welcome to %s: %s", getattr(user, "id", "?"), e)
+        try:
+            await bot.send_message(chat.id, "✅ Verified — welcome!",
+                                   reply_markup=KB(rows) if rows else None)
+        except Exception as e2:
+            log.debug("Could not send the fallback welcome: %s", e2)
+
+
+async def join_gate(bot, chat, user) -> bool:
+    """🚪 What a stranger gets: a question until they answer it, then the links.
+
+    ``False`` means "not handled" — the check is off, or the user is an admin.
+    """
+    if not join_check_enabled() or chat is None or user is None:
+        return False
+    if getattr(user, "is_bot", False) or getattr(user, "id", None) in ADMINS:
+        return False
+    if join_is_verified(getattr(user, "id", None)):
+        await send_join_welcome(bot, chat, user)
+        return True
+    await ask_join_question(bot, chat, user)
+    return True
+
+
+async def join_pass(bot, chat, user, record, message=None) -> None:
+    """The right answer: remember them and hand over the price-chat links."""
+    forget_join_challenge(user.id)
+    verify_join_user(user.id, record.get("name") or join_user_name(user))
+    await _safe(bot.delete_message, chat.id, record.get("msg_id"))
+    if message is not None:
+        await _safe(message.delete)          # the answer itself has served its purpose
+    save()
+    log.info("🚪 %s (%s) answered the join question", record.get("name"), user.id)
+    await send_join_welcome(bot, chat, user)
+
+
+async def join_fail(bot, chat, user, record, message=None) -> None:
+    """A wrong answer: count it, and start a cooldown when the attempts are gone."""
+    record["tries"] = int(record.get("tries") or 0) + 1
+    if message is not None:
+        await _safe(message.delete)          # the chat stays the check's, not a chat room
+    left = join_check_attempts() - record["tries"]
+    if left <= 0:
+        record["locked_until"] = int(time.time()) + join_lock_minutes() * 60
+        await _safe(bot.delete_message, chat.id, record.get("msg_id"))
+        record["msg_id"] = None
+        save()
+        await _safe(bot.send_message, chat.id, join_locked_text(record), parse_mode="HTML")
+        log.info("🚪 %s (%s) ran out of join attempts", record.get("name"), user.id)
+        return
+    save()
+    try:                                     # one message: the question, refreshed
+        await bot.edit_message_text(render_join_question(record, left), chat_id=chat.id,
+                                    message_id=record.get("msg_id"), parse_mode="HTML",
+                                    disable_web_page_preview=True,
+                                    reply_markup=join_question_kb())
+    except Exception as e:
+        log.debug("Could not refresh the join question for %s: %s", user.id, e)
+    await _safe(bot.send_message, chat.id, f"❌ Not quite — {left} attempt(s) left.")
+
+
+async def join_answer(u, c) -> bool:
+    """A private message from a stranger: the join check owns it. True = handled."""
+    chat, user = getattr(u, "effective_chat", None), getattr(u, "effective_user", None)
+    if chat is None or user is None or getattr(chat, "type", "") != "private":
+        return False
+    if getattr(user, "is_bot", False) or user.id in ADMINS:
+        return False
+    if not join_check_enabled() or getattr(c, "bot", None) is None:
+        return False
+    if join_is_verified(user.id):
+        return True                       # already verified: answer nothing, but consume it
+    msg = message_of(u)
+    text = (getattr(msg, "text", None) or "").strip()
+    record = join_challenge(user.id)
+    if record is None:
+        await ask_join_question(c.bot, chat, user)      # the state was cleaned, ask again
+        return True
+    if not text:                          # a photo or sticker is not an answer
+        return True
+    if join_cooldown_left(record):
+        # still waiting out the wrong answers: the question is not on screen, so
+        # answering it is not the way back in
+        await _safe(c.bot.send_message, chat.id, join_locked_text(record), parse_mode="HTML")
+        return True
+    if int(record.get("expires") or 0) and int(time.time()) > int(record["expires"]):
+        await _safe(c.bot.send_message, chat.id,
+                    "⏰ That question expired — here is a new one.", parse_mode="HTML")
+        await ask_join_question(c.bot, chat, user)
+        return True
+    if join_answer_matches(text, record.get("answer")):
+        await join_pass(c.bot, chat, user, record, msg)
+    else:
+        await join_fail(c.bot, chat, user, record, msg)
+    return True
+
+
+async def join_gate_button(u, c) -> None:
+    """The join check's own buttons — the only ones a stranger may press."""
+    q = u.callback_query
+    data = str(getattr(q, "data", "") or "")
+    chat, user = getattr(u, "effective_chat", None), getattr(u, "effective_user", None)
+    if chat is None or getattr(chat, "type", "") != "private" or user is None \
+            or not join_check_enabled() or getattr(c, "bot", None) is None:
+        return await q.answer()
+    if data == "gate_new":
+        if join_is_verified(user.id):
+            return await q.answer("✅ You are already verified.", show_alert=True)
+        await q.answer("🔄 New question")
+        return await ask_join_question(c.bot, chat, user)
+    if data == "gate_help":
+        return await q.answer("Answer the question above and I will send the links to the "
+                              "price channel and group. Ask the owner if you are stuck.",
+                              show_alert=True)
+    await q.answer()
+
+
+async def verify_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    """/verify — (re)send the join question, or the links once it is answered."""
+    chat, user = getattr(u, "effective_chat", None), getattr(u, "effective_user", None)
+    if chat is None or getattr(chat, "type", "") != "private" or user is None:
+        message = getattr(u, "effective_message", None)
+        if message is not None:
+            await message.reply_text("Send /verify to me in a private chat.")
+        return
+    if is_admin(u):                       # the owner gets the settings screen instead
+        return await u.effective_message.reply_html(join_check_text(), reply_markup=join_check_kb())
+    if not join_check_enabled():
+        return await u.effective_message.reply_text(
+            "✅ There is nothing to verify — the owner has switched the join check off.")
+    await join_gate(c.bot, chat, user)
+
+
+async def joincheck_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    """/joincheck — the 🚪 screen (private chat only)."""
+    if not is_admin(u) or getattr(u.effective_chat, "type", "") != "private":
+        return
+    await u.effective_message.reply_html(join_check_text(), reply_markup=join_check_kb())
+
+
+async def join_check_preview(u, c) -> None:
+    """👁 Show the admin exactly what a stranger receives."""
+    user = u.effective_user
+    chat = u.effective_chat
+    question, answer = join_question()
+    record = {"question": question, "name": join_user_name(user) or "there"}
+    await _safe(c.bot.send_message, chat.id,
+                render_join_question(record, join_check_attempts()), parse_mode="HTML",
+                disable_web_page_preview=True, reply_markup=join_question_kb())
+    await _safe(c.bot.send_message, chat.id,
+                f"👁 <i>Preview — the answer here is <code>{html_escape(answer)}</code>; "
+                f"the member types it and gets the welcome below.</i>", parse_mode="HTML")
+    rows = await join_link_buttons(c.bot)
+    await _safe(c.bot.send_message, chat.id, join_welcome_text(user), parse_mode="HTML",
+                disable_web_page_preview=True, reply_markup=KB(rows) if rows else None)
+
+
 # ── 📤 auto-forward: repost what the admin sends here ───────────────────────
 def message_of(u):
     """The message of an update — ``channel_post`` included (via effective_message)."""
@@ -4994,6 +5683,9 @@ class ForwardSourceFilter(filters.MessageFilter):
 
 async def on_private_media(u: Update, c: ContextTypes.DEFAULT_TYPE):
     """Anything else an admin sends privately → 📤 repost it to group/channel."""
+    if not is_admin(u):
+        # 🚪 a stranger cannot post into the group through the bot
+        return await join_answer(u, c)
     await forward_to_targets(u, c)
 
 async def undo_forward(u, c, token: str) -> bool:
@@ -5616,7 +6308,9 @@ async def on_photo(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 async def on_animation(u: Update, c: ContextTypes.DEFAULT_TYPE):
     """An admin sends a GIF → the animated post banner, or 📤 a repost."""
-    if not is_admin(u) or u.effective_chat.type != "private": return
+    if not is_admin(u):
+        return await join_answer(u, c)      # 🚪 a stranger gets the join question
+    if u.effective_chat.type != "private": return
     if edit_get(u, "awaiting_custom") not in BANNER_AWAITING:
         await forward_to_targets(u, c)
         return
@@ -5631,7 +6325,9 @@ async def on_animation(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 async def on_sticker(u: Update, c: ContextTypes.DEFAULT_TYPE):
     """A premium emoji sticker is exactly what a button icon is — accept one."""
-    if not is_admin(u) or u.effective_chat.type != "private": return
+    if not is_admin(u):
+        return await join_answer(u, c)      # 🚪 a stranger gets the join question
+    if u.effective_chat.type != "private": return
     awaiting = edit_get(u, "awaiting_custom")
     if not isinstance(awaiting, str) or not awaiting.startswith("icon:"):
         await forward_to_targets(u, c)   # not an icon → 📤 repost it instead
@@ -5777,7 +6473,14 @@ async def handle_database_paste(u: Update, txt: str, awaiting=None) -> bool:
 
 
 async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(u) or u.effective_chat.type != "private": return
+    chat = getattr(u, "effective_chat", None)
+    if not is_admin(u):
+        # 🚪 Every private message a stranger sends belongs to the join check:
+        # it is either the answer, or one more reason to show the question.
+        if chat is not None and getattr(chat, "type", "") == "private":
+            return await join_answer(u, c)
+        return
+    if chat is None or chat.type != "private": return
     txt = u.message.text.strip()
 
     awaiting = edit_get(u, "awaiting_custom")
@@ -5945,6 +6648,58 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
         edit_pop(u, "awaiting_custom")
         await u.message.reply_html("✅ Challenge message saved.\\n\\n" + antiscam_text(),
                                    reply_markup=antiscam_kb())
+        return
+
+    # 🚪 Join check → ✍️ Set my own question: "question | answer" in one message.
+    if awaiting == "join_question":
+        if txt.lower() in ("/cancel", "cancel"):
+            edit_pop(u, "awaiting_custom")
+            return await u.message.reply_text("❌ Cancelled.", reply_markup=join_check_kb())
+        if txt.lower() in ("default", "reset", "builtin", "-", "none"):
+            state["settings"]["join_check_kind"] = "math"
+            state["settings"]["join_question"] = ""
+            state["settings"]["join_answer"] = ""
+            save()
+            edit_pop(u, "awaiting_custom")
+            return await u.message.reply_html("♻️ Back to the built-in maths sum.\n\n"
+                                              + join_check_text(), reply_markup=join_check_kb())
+        if "|" not in txt:
+            return await u.message.reply_html(
+                "❌ Send the question and its answer together, separated by <b>|</b>:\n"
+                "<code>Which exchange is this bot for? | okx</code>\n\n"
+                "The answer ignores capitals, spaces and punctuation. /cancel to stop.")
+        question, answer = (part.strip() for part in txt.split("|", 1))
+        if not question or not answer:
+            return await u.message.reply_html(
+                "❌ Both halves are needed — the question <i>and</i> the answer after <b>|</b>. "
+                "Try again, or /cancel.")
+        if len(question) > JOIN_MAX_QUESTION or len(answer) > JOIN_MAX_ANSWER:
+            return await u.message.reply_text(
+                f"❌ Too long (question {JOIN_MAX_QUESTION}, answer {JOIN_MAX_ANSWER} "
+                "characters). Try again, or /cancel.")
+        state["settings"]["join_question"] = clean_join_question(question)
+        state["settings"]["join_answer"] = clean_join_answer(answer)
+        state["settings"]["join_check_kind"] = "custom"
+        save()
+        edit_pop(u, "awaiting_custom")
+        await u.message.reply_html("✅ Your own question is saved.\n\n" + join_check_text(),
+                                   reply_markup=join_check_kb())
+        return
+
+    # 🚪 Join check → 📝 Edit welcome: the message a verified member receives.
+    if awaiting == "join_welcome":
+        if txt.lower() in ("/cancel", "cancel"):
+            edit_pop(u, "awaiting_custom")
+            return await u.message.reply_text("❌ Cancelled.", reply_markup=join_check_kb())
+        value = "" if txt.lower() in ("default", "reset", "-", "none") else txt
+        if len(value) > JOIN_MAX_WELCOME:
+            return await u.message.reply_text(
+                f"❌ Too long (max {JOIN_MAX_WELCOME} characters). Try again, or /cancel.")
+        state["settings"]["join_welcome"] = clean_join_welcome(value)
+        save()
+        edit_pop(u, "awaiting_custom")
+        await u.message.reply_html("✅ Welcome message saved.\n\n" + join_check_text(),
+                                   reply_markup=join_check_kb())
         return
 
     if awaiting in ("header", "body", "footer"):
@@ -6415,7 +7170,9 @@ def list_kb():
 
 async def on_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
     q = u.callback_query
-    if not is_admin(u): return await q.answer()
+    if not is_admin(u):
+        # 🚪 a stranger may press the join check's own two buttons and nothing else
+        return await join_gate_button(u, c)
     d = q.data
 
     if d == "post":
@@ -6634,6 +7391,127 @@ async def on_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
     elif d == "captcha_preview":
         await q.answer("Sending a preview…")
         return await captcha_preview(u, c)
+
+    # ── 🚪 join check: the question a stranger answers ──────────────────────
+    elif d == "joinc":
+        if edit_get(u, "awaiting_custom"):
+            edit_pop(u, "awaiting_custom")
+        await q.answer()
+        return await q.edit_message_text(join_check_text(), parse_mode="HTML",
+                                         reply_markup=join_check_kb())
+
+    elif d == "joinc_toggle":
+        state["settings"]["join_check_enabled"] = not join_check_enabled()
+        save()
+        await q.answer(f"Join check {'ON' if join_check_enabled() else 'OFF'}")
+        return await q.edit_message_text(join_check_text(), parse_mode="HTML",
+                                         reply_markup=join_check_kb())
+
+    elif d == "joinc_kind":
+        kinds = JOIN_CHECK_KINDS
+        state["settings"]["join_check_kind"] = kinds[
+            (kinds.index(join_check_kind()) + 1) % len(kinds)]
+        save()
+        note = ""
+        if join_check_kind() == "custom" and not join_custom_question()[0]:
+            note = " — tap ✍️ Set my own question"
+        await q.answer(f"Question: {JOIN_KIND_SHORT[join_check_kind()]}{note}")
+        return await q.edit_message_text(join_check_text(), parse_mode="HTML",
+                                         reply_markup=join_check_kb())
+
+    elif d == "joinc_attempts":
+        choices = JOIN_ATTEMPT_CHOICES
+        state["settings"]["join_check_attempts"] = choices[
+            (choices.index(join_check_attempts()) + 1) % len(choices)]
+        save()
+        await q.answer(f"Attempts: {join_check_attempts()}")
+        return await q.edit_message_text(join_check_text(), parse_mode="HTML",
+                                         reply_markup=join_check_kb())
+
+    elif d == "joinc_timeout":
+        choices = JOIN_TIMEOUT_CHOICES
+        state["settings"]["join_check_timeout"] = choices[
+            (choices.index(join_check_timeout()) + 1) % len(choices)]
+        save()
+        await q.answer(f"Answer within {join_check_timeout()} min")
+        return await q.edit_message_text(join_check_text(), parse_mode="HTML",
+                                         reply_markup=join_check_kb())
+
+    elif d == "joinc_lock":
+        choices = JOIN_LOCK_CHOICES
+        state["settings"]["join_lock_minutes"] = choices[
+            (choices.index(join_lock_minutes()) + 1) % len(choices)]
+        save()
+        await q.answer(f"Cooldown: {JOIN_LOCK_TITLES.get(join_lock_minutes())}")
+        return await q.edit_message_text(join_check_text(), parse_mode="HTML",
+                                         reply_markup=join_check_kb())
+
+    elif d == "joinc_ask":
+        edit_set(u, "awaiting_custom", "join_question")
+        await q.answer("Send: question | answer")
+        return await q.edit_message_text(
+            "🚪 <b>Your own join question</b>\n\n"
+            "Send the question and its answer in one message, separated by <b>|</b> — for "
+            "example:\n"
+            "<code>Which exchange is this bot for? | okx</code>\n\n"
+            "The answer is matched without regard to capitals, spaces or punctuation, so "
+            "<i>OKX</i>, <i>okx</i> and <i>okx!</i> all pass.\n\n"
+            "Send <code>default</code> to go back to the built-in maths sum, or /cancel to "
+            "stop.",
+            parse_mode="HTML", reply_markup=KB([[B("❌ Cancel", callback_data="joinc")]]))
+
+    elif d == "joinc_preview":
+        await q.answer("Sending a preview…")
+        return await join_check_preview(u, c)
+
+    elif d == "joinc_welcome":
+        edit_set(u, "awaiting_custom", "join_welcome")
+        await q.answer("Send the welcome message")
+        return await q.edit_message_text(
+            "📝 <b>The welcome a verified member gets</b>\n\n"
+            "This is the last thing a stranger reads — the place to say where the prices "
+            "are and who to ask.\n\n"
+            "Placeholders: <code>{NAME}</code> <code>{WHERE}</code> "
+            "<code>{CHANNEL}</code> <code>{GROUP}</code> <code>{ASSET}</code> "
+            "<code>{FIAT}</code> <code>{PAIR}</code>\n"
+            "<code>{WHERE}</code> becomes \"The prices are posted in …\" and is empty when "
+            "no chat is set.\n"
+            "HTML allowed: &lt;b&gt; &lt;i&gt; &lt;code&gt; &lt;a&gt;\n\n"
+            "Send <code>default</code> to go back to the built-in text, or /cancel to stop.",
+            parse_mode="HTML", reply_markup=KB([[B("❌ Cancel", callback_data="joinc")]]))
+
+    elif d == "joinc_welcome_reset":
+        state["settings"]["join_welcome"] = ""
+        save()
+        await q.answer("♻️ Welcome message reset")
+        return await q.edit_message_text(join_check_text(), parse_mode="HTML",
+                                         reply_markup=join_check_kb())
+
+    elif d == "joinc_verified":
+        records = join_verified()
+        newest = sorted(records.items(), key=lambda item: (item[1] or {}).get("at") or 0,
+                        reverse=True)[:8]
+        if not newest:
+            return await q.answer("Nobody has answered yet.", show_alert=True)
+        names = "\n".join(f"• {html_escape((record or {}).get('name') or 'member')}"
+                          for _key, record in newest)
+        return await q.answer(f"{len(records)} verified:\n{names}"[:900], show_alert=True)
+
+    elif d == "joinc_forget":
+        forgotten = forget_join_verified()
+        state["join_check"] = {}
+        save()
+        await q.answer("🗑 Forgotten — they will be asked again"
+                       if forgotten else "Nobody to forget")
+        return await q.edit_message_text(join_check_text(), parse_mode="HTML",
+                                         reply_markup=join_check_kb())
+
+    elif d == "joinc_invites":
+        state["join_invites"] = {}
+        save()
+        await q.answer("♻️ Cached invite links cleared")
+        return await q.edit_message_text(join_check_text(), parse_mode="HTML",
+                                         reply_markup=join_check_kb())
 
     elif d == "toggle_forward_target":
         chosen = cycle_forward_target()
@@ -7708,9 +8586,11 @@ async def error_handler(update, context):
 # ── run ──
 PRIVATE_COMMANDS = [
     BotCommand("start", "Open the bot control panel"),
+    BotCommand("verify", "Join check — the question, or the price-chat links"),
 ]
 ADMIN_PRIVATE_COMMANDS = [
     BotCommand("start", "Open the bot control panel"),
+    BotCommand("joincheck", "The 🚪 question a new user answers"),
     BotCommand("setgroup", "Set the group for price updates"),
     BotCommand("setchannel", "Set the price channel — pick one or send its link"),
     BotCommand("forwardfrom", "Set up forwarding from this chat"),
@@ -7725,14 +8605,15 @@ ADMIN_PRIVATE_COMMANDS = [
 async def configure_bot_commands(bot, *, include_setup: bool = False):
     """Publish Telegram's private-chat command menu for users and admins.
 
-    The default private menu only exposes /start. Each configured admin gets a
-    more useful, private menu with the commands the bot actually handles.
+    The default private menu exposes /start and /verify (the join check). Each
+    configured admin gets a more useful, private menu with the commands the bot
+    actually handles.
     Failures are non-fatal: an unavailable Bot API must not stop the bot.
     """
     try:
         await bot.set_my_commands(PRIVATE_COMMANDS, scope=BotCommandScopeAllPrivateChats())
     except Exception as exc:
-        log.warning("Could not publish the private /start command: %s", exc)
+        log.warning("Could not publish the private command menu: %s", exc)
 
     commands = list(ADMIN_PRIVATE_COMMANDS)
     if include_setup:
@@ -7757,6 +8638,9 @@ def register_handlers(app):
     # added to a channel would never be seen without this filter.
     with_channel_posts = filters.UpdateType.MESSAGES | filters.UpdateType.CHANNEL_POSTS
     app.add_handler(CommandHandler("start", start, filters=with_channel_posts))
+    # 🚪 the join check: /verify for a stranger, /joincheck for the owner
+    app.add_handler(CommandHandler(["verify", "join"], verify_cmd))
+    app.add_handler(CommandHandler("joincheck", joincheck_cmd))
     app.add_handler(CommandHandler("setgroup", setgroup))
     app.add_handler(CommandHandler("setchannel", setchannel, filters=with_channel_posts))
     # ↪️ pick the chats whose messages are relayed into the group

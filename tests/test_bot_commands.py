@@ -15,11 +15,11 @@ def test_private_command_menu_shows_start_to_everyone_and_admin_tools_to_admins(
     assert api.set_my_commands.await_count == 2
     public_call, admin_call = api.set_my_commands.await_args_list
     assert isinstance(public_call.kwargs["scope"], BotCommandScopeAllPrivateChats)
-    assert [command.command for command in public_call.args[0]] == ["start"]
+    assert [command.command for command in public_call.args[0]] == ["start", "verify"]
     assert isinstance(admin_call.kwargs["scope"], BotCommandScopeChat)
     assert admin_call.kwargs["scope"].chat_id == 424242
     assert {command.command for command in admin_call.args[0]} == {
-        "start", "setgroup", "setchannel", "forwardfrom", "stopforward",
+        "start", "joincheck", "setgroup", "setchannel", "forwardfrom", "stopforward",
         "preview", "cleanup", "database", "cancel",
     }
 

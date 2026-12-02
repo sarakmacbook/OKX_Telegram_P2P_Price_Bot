@@ -438,7 +438,9 @@ docker compose up -d --build
    or groups to forward from in **⚙️ Settings → ↪️ Forward from** — tap one of the
    chats the bot has joined (**🗂**), send its **link**, or **forward a post** from
    it (the way for a private channel), then tap **➕**. Check **🛡 Anti-scam** so
-   newcomers have to type a random word before they can post.
+   newcomers have to type a random word before they can post, and tune the
+   **🚪 join check** in ⚙️ Settings — the question a stranger answers in a private
+   chat before the bot sends them the links to your channel and group.
 
 ### Panel buttons
 
@@ -450,7 +452,7 @@ docker compose up -d --build
 | 👥 **Set group** | One click: choose the group that receives updates |
 | 📢 **Set channel** | The price channel: **pick one the bot has joined** (public or private), **add one by link** (`t.me/name`, `@name`, `t.me/+hash`, a private `t.me/c/…` link or a `-100…` id), or use **📲** to let Telegram add the bot with the rights it needs — see [📢 Post to a channel](#-post-to-a-channel-in-addition-to-the-group) |
 | 🛡 **Anti-scam** | Mute newcomers until they type a random word — see [🛡 Anti-scam verification](#-anti-scam-verification) |
-| ⚙️ **Settings** | Liquidity, **📈 price movement** (▲▼ badge + minimum move), Buy/Sell buttons, auto-delete timers, **🧹 group cleanup** (join notices + the useless messages), **📤 private-message forwarding**, **↪️ forwarding into the group + which chats to forward from** (by deep link, by pasting a link, or by forwarding a post — private channels included), **🖼 button icons & post banner** |
+| ⚙️ **Settings** | Liquidity, **📈 price movement** (▲▼ badge + minimum move), Buy/Sell buttons, auto-delete timers, **🧹 group cleanup** (join notices + the useless messages), **📤 private-message forwarding**, **↪️ forwarding into the group + which chats to forward from** (by deep link, by pasting a link, or by forwarding a post — private channels included), **🖼 button icons & post banner**, 🚪 **join check** (the question a new user answers) |
 | 🔘 **Manage buttons** | Add custom buttons, remove/restore Buy or Sell, and edit labels + links |
 | 📝 **Custom Msg** | Customize the **full** post: header, body (per-merchant template), footer — or pick a ready-made **🎨 Message template** |
 | 👁 **Preview** | See exactly how the group post will look |
@@ -962,6 +964,80 @@ exact message with a sample word.
 **Delete messages** (to remove wrong answers). Without them it logs a warning and
 simply skips the check instead of failing. Admins of the bot and other bots are
 never challenged.
+
+> 🚪 This check guards the **group**. The **private chat** has its own one — see
+> [🚪 Join check](#-join-check-what-a-new-user-is-asked) below.
+
+---
+
+## 🚪 Join check (what a new user is asked)
+
+The bot belongs to its owner, so somebody who finds it and sends `/start` is not
+left with a bare “⛔ not authorised”. They are **asked one short question first**
+— and only an answer opens the bot:
+
+1. A stranger sends `/start` → the bot asks a question (a random sum by default).
+2. The right answer → the bot remembers them and sends the **links to your price
+   channel and group** ➡️, so a newcomer lands where the prices are.
+3. A wrong answer → their message is deleted and the question shows how many
+   attempts are left.
+4. Out of attempts → a **cooldown** (15 minutes by default), then they may try again.
+5. Every `/start` **until they answer** asks again; `/verify` brings the question
+   (or the links, once it is answered) back at any time.
+
+The bot's admins are never asked, and the check is **ON out of the box** — switch
+it off in one tap if your bot is meant to be public.
+
+Open the bot → **⚙️ Settings → 🚪 Join check** (or send `/joincheck`):
+
+| Setting | Values |
+|---|---|
+| Join check | **ON ✅** / OFF ❌ |
+| Question | **➕ A maths sum** · 🔤 Type the word · ✍️ My own question |
+| Wrong answers allowed | 1 · 2 · **3** · 5 |
+| Answer within | 2 · 5 · **10** · 30 minutes |
+| Cooldown after failing | 5 min · **15 min** · 1 hour · 12 hours |
+
+### Your own question
+
+Tap **✍️ Set my own question** and send the question **and** its answer in one
+message, separated by `|`:
+
+```
+Which exchange is this bot for? | okx
+```
+
+The answer ignores capitals, spaces and punctuation — `OKX`, `okx!` and ` ok x `
+all pass. Send `default` while editing to go back to the same built-in sum.
+
+### The welcome they get
+
+**📝 Edit welcome** rewrites the message a verified member receives; it is sent
+together with a ➡️ button for each chat the prices go to:
+
+| Placeholder | Replaced with |
+|---|---|
+| `{NAME}` | Their name |
+| `{WHERE}` | “The prices are posted in …” (empty when no chat is set) |
+| `{CHANNEL}` / `{GROUP}` | The channel / group title |
+| `{ASSET}` `{FIAT}` `{PAIR}` | e.g. `USDT`, `USD`, `USDT/USD` |
+
+**👁 Preview** sends you exactly what a stranger is asked and what a verified
+member receives — the answer included, so you can try it yourself.
+
+### The ➡️ buttons
+
+A public chat gets `https://t.me/<name>`. A **private** channel or group has no
+public link, so the bot creates one **invite link** the first time it is needed
+and reuses it (♻️ **Refresh invite links** makes a fresh set). It needs the
+**Invite users** right there; without it the welcome is simply sent without that
+button.
+
+**🗑 Forget verified** empties the list, so everybody answers again — useful after
+changing the question. **👥 Verified** shows how many members passed.
+
+> ℹ️ The check only ever asks: it cannot mute or remove anybody in a private chat.
+> Banning in the group is still the [🛡 anti-scam](#-anti-scam-verification) check.
 
 ---
 
